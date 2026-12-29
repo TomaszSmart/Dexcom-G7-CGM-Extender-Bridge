@@ -37,7 +37,10 @@ bool g7_cgms_phone_connected(void);
 /* True while the connected phone collects readings: it has used the CGM service. */
 bool g7_cgms_collecting(void);
 
-/* Pushes a new live reading to a connected, subscribed phone (no-op otherwise). */
+/*
+ * Pushes a new live reading to a connected, subscribed phone (no-op otherwise). After
+ * g7_cgms_time_changed() it first waits for the phone to read the new sensor time.
+ */
 void g7_cgms_notify_reading(const struct g7_record *rec);
 
 #endif /* G7_CGMS_H_ */
