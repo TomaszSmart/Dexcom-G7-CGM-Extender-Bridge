@@ -87,6 +87,21 @@ static void collector_active(void)
 	}
 }
 
+/*
+ * xDrip+ dates every reading with the session start it worked out from CGM Status when
+ * the link became ready. After the sensor clock changed, a reading sent before it has
+ * read the status again would land days off, so the reading waits here until then.
+ */
+#define LATE_READING_DELAY_MS 2000 /* lets xDrip+ process the status first */
+
+static bool clock_stale;
+static bool withheld_on_link; /* already waited one reading on this link */
+static bool have_late;
+static struct g7_record late_reading;
+
+static void send_late_reading(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(late_reading_work, send_late_reading);
+
 /* Session Start Time placeholder (2026-01-01) until the phone has told us its
  * clock: xDrip+ reads it, finds it more than 2 minutes off and writes "now".
  */
@@ -152,6 +167,10 @@ static ssize_t read_status(struct bt_conn *conn, const struct bt_gatt_attr *attr
 	if (offset == 0) {
 		LOG_INF("Phone read CGM status (sensor at %u min = %u.%u days, status 0x%02x)", now,
 			now / 1440, (now % 1440) * 10 / 1440, sensor_status);
+		clock_stale = false;
+		if (have_late) {
+			k_work_reschedule(&late_reading_work, K_MSEC(LATE_READING_DELAY_MS));
+		}
 	}
 	return bt_gatt_attr_read(conn, attr, buf, len, offset, status, sizeof(status));
 }
@@ -612,6 +631,7 @@ static void cgms_connected(struct bt_conn *conn, uint8_t err)
 	}
 	phone = bt_conn_ref(conn);
 	collector_seen = false;
+	withheld_on_link = false;
 	LOG_INF("Phone connected");
 }
 
@@ -701,6 +721,8 @@ void g7_cgms_set_sensor_state(bool session_ended, bool failed)
 
 void g7_cgms_time_changed(void)
 {
+	clock_stale = true;
+	have_late = false; /* it was on the old clock */
 	/* xDrip+ only reads CGM Status when a connection becomes ready. */
 	if (phone) {
 		k_work_schedule(&kick_work, K_SECONDS(1));
@@ -717,7 +739,7 @@ bool g7_cgms_collecting(void)
 	return phone != NULL && collector_seen;
 }
 
-void g7_cgms_notify_reading(const struct g7_record *rec)
+static void push_reading(const struct g7_record *rec)
 {
 	if (!phone || !meas_notify || atomic_get(&busy)) {
 		return; /* the phone will backfill it via RACP */
@@ -730,4 +752,33 @@ void g7_cgms_notify_reading(const struct g7_record *rec)
 	} else {
 		LOG_INF("Sent %u mg/dL to phone", rec->mgdl);
 	}
+}
+
+static void send_late_reading(struct k_work *work)
+{
+	if (have_late) {
+		have_late = false;
+		push_reading(&late_reading);
+	}
+}
+
+void g7_cgms_notify_reading(const struct g7_record *rec)
+{
+	if (clock_stale) {
+		late_reading = *rec;
+		have_late = true;
+		if (!phone || !meas_notify) {
+			return;
+		}
+		if (!withheld_on_link) {
+			withheld_on_link = true;
+			LOG_INF("Holding the reading until the phone knows the new sensor time");
+			return;
+		}
+		/* A whole cycle on one link without a status read: never go silent. */
+		LOG_WRN("Phone has not read the CGM status, sending anyway");
+		clock_stale = false;
+	}
+	have_late = false;
+	push_reading(rec);
 }

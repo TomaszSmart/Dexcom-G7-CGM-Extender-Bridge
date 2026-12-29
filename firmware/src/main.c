@@ -465,6 +465,54 @@ static struct bt_gatt_subscribe_params backfill_subscribe_params;
 static struct bt_gatt_write_params backfill_write_params;
 static uint8_t backfill_req[9];
 static unsigned int backfill_rx, backfill_new;
+static bool backfill_running;
+
+/*
+ * History still missing here. Stays open until the G7 reports the backfill done, so
+ * one that was cut off, rejected or never sent is asked for again at the next reading.
+ */
+#define BACKFILL_MAX_TRIES 12 /* about an hour of readings */
+
+static struct {
+	bool open;
+	uint32_t start_s; /* G7 time of the last reading before the gap, 0 = none */
+	uint8_t tries;
+} gap;
+
+/*
+ * xDrip+ asks for missing history as soon as a live reading arrives. While we are
+ * still fetching that history from the G7, hold the reading back (briefly), so that
+ * xDrip+ finds the gap already filled.
+ */
+#define HOLD_READING_MAX_MS 10000
+
+static struct g7_record held_reading;
+static atomic_t reading_held;
+
+static void send_held_reading(struct k_work *work)
+{
+	if (atomic_clear(&reading_held)) {
+		g7_cgms_notify_reading(&held_reading);
+	}
+}
+
+static K_WORK_DELAYABLE_DEFINE(held_reading_work, send_held_reading);
+
+static void hold_reading(const struct g7_record *rec)
+{
+	held_reading = *rec;
+	atomic_set(&reading_held, 1);
+	k_work_reschedule(&held_reading_work, K_MSEC(HOLD_READING_MAX_MS));
+}
+
+/* The backfill ended, one way or another: let the held reading go. */
+static void backfill_over(void)
+{
+	backfill_running = false;
+	if (atomic_get(&reading_held)) {
+		k_work_reschedule(&held_reading_work, K_NO_WAIT);
+	}
+}
 
 /* Sensor whose clock g7_history is synced to (it restarts with every sensor). */
 static bt_addr_le_t clock_sensor;
@@ -512,6 +560,7 @@ static void backfill_written(struct bt_conn *conn, uint8_t err, struct bt_gatt_w
 {
 	if (err) {
 		LOG_ERR("Backfill request rejected (ATT err 0x%02x)", err);
+		backfill_over();
 	}
 }
 
@@ -527,6 +576,7 @@ static void send_backfill_request(struct bt_conn *conn)
 
 	if (err) {
 		LOG_ERR("Failed to send backfill request (err %d)", err);
+		backfill_over();
 	}
 }
 
@@ -535,6 +585,7 @@ static void backfill_subscribed(struct bt_conn *conn, uint8_t err,
 {
 	if (err) {
 		LOG_ERR("Enabling backfill notifications failed (ATT err 0x%02x)", err);
+		backfill_over();
 		return;
 	}
 	send_backfill_request(conn);
@@ -542,32 +593,57 @@ static void backfill_subscribed(struct bt_conn *conn, uint8_t err,
 
 /*
  * `reading_s` is the new reading's G7 time; `last` the newest record we had
- * before it (NULL if none). Requests everything in between, capped at 24 h, in
- * xDrip+'s BackFillTxMessage2 format: 59 <start u32 LE> <end u32 LE>.
+ * before it (NULL if none). A gap that is still open keeps its older start.
  */
-/* Returns true if a backfill was requested. */
-static bool request_backfill(struct bt_conn *conn, uint32_t reading_s, const struct g7_record *last)
+static void note_gap(uint32_t reading_s, const struct g7_record *last)
 {
-	if (!backfill_handle) {
+	uint16_t reading_min = (uint16_t)MIN(reading_s / 60, UINT16_MAX);
+
+	if (gap.open) {
+		return;
+	}
+	if (last && (reading_min <= last->minute || reading_min - last->minute <= 7)) {
+		return; /* no gap worth asking for */
+	}
+	gap.open = true;
+	gap.start_s = last ? (uint32_t)last->minute * 60 : 0;
+	gap.tries = 0;
+}
+
+/*
+ * Requests the open gap up to the reading at `reading_s`, capped at 24 h, in
+ * xDrip+'s BackFillTxMessage2 format: 59 <start u32 LE> <end u32 LE>.
+ * Returns true if a backfill is now running.
+ */
+static bool request_backfill(struct bt_conn *conn, uint32_t reading_s)
+{
+	if (!gap.open || !backfill_handle) {
+		return false;
+	}
+	if (backfill_running) {
+		return true;
+	}
+	if (gap.tries >= BACKFILL_MAX_TRIES) {
+		LOG_WRN("Backfill failed %u times, giving up on this gap", gap.tries);
+		gap.open = false;
 		return false;
 	}
 
 	uint32_t gap_s = BACKFILL_MAX_S;
-	uint16_t reading_min = (uint16_t)MIN(reading_s / 60, UINT16_MAX);
 
-	if (last) {
-		if (reading_min <= last->minute || reading_min - last->minute <= 7) {
-			return false; /* no gap worth asking for */
-		}
-		gap_s = MIN((uint32_t)(reading_min - last->minute) * 60 + 120, BACKFILL_MAX_S);
+	if (gap.start_s && reading_s > gap.start_s) {
+		gap_s = MIN(reading_s - gap.start_s + 120, BACKFILL_MAX_S);
 	}
 
 	uint32_t start = reading_s > gap_s ? reading_s - gap_s : 1;
 	uint32_t end = reading_s > 60 ? reading_s - 60 : 1;
 
 	if (start >= end) {
+		gap.open = false;
 		return false;
 	}
+	gap.tries++;
+	backfill_running = true;
 
 	backfill_req[0] = G7_OP_BACKFILL_FINISHED; /* 0x59 is both request and done */
 	sys_put_le32(start, backfill_req + 1);
@@ -588,9 +664,9 @@ static bool request_backfill(struct bt_conn *conn, uint32_t reading_s, const str
 		send_backfill_request(conn);
 	} else if (err) {
 		LOG_ERR("Subscribe to backfill failed (err %d)", err);
-		return false;
+		backfill_running = false;
 	}
-	return true;
+	return backfill_running;
 }
 
 /* --- session info: ask once per sensor for its session length (extended version) --- */
@@ -601,8 +677,6 @@ static bool request_backfill(struct bt_conn *conn, uint32_t reading_s, const str
 static struct {
 	bool pending;
 	uint32_t reading_s;
-	bool have_last;
-	struct g7_record last;
 } deferred_backfill;
 
 static struct bt_gatt_write_params version_write_params;
@@ -631,6 +705,7 @@ static void version_written(struct bt_conn *conn, uint8_t err, struct bt_gatt_wr
 {
 	if (err) {
 		LOG_ERR("Extended version request rejected (ATT err 0x%02x)", err);
+		backfill_over();
 	}
 }
 
@@ -641,12 +716,9 @@ static bool session_length_known(struct bt_conn *conn)
 	return g7_config_get_session(bt_conn_get_dst(conn), &info) && info.length_s;
 }
 
-static void request_session_info(struct bt_conn *conn)
+/* Returns true if the request was sent. */
+static bool request_session_info(struct bt_conn *conn)
 {
-	if (session_length_known(conn)) {
-		return; /* known for this sensor, saved in flash */
-	}
-
 	version_write_params.func = version_written;
 	version_write_params.handle = control_handle;
 	version_write_params.offset = 0;
@@ -657,9 +729,10 @@ static void request_session_info(struct bt_conn *conn)
 
 	if (err) {
 		LOG_ERR("Failed to send extended version request (err %d)", err);
-	} else {
-		LOG_INF("Asking the sensor for its session length (0x52)");
+		return false;
 	}
+	LOG_INF("Asking the sensor for its session length (0x52)");
+	return true;
 }
 
 static void on_extended_version(struct bt_conn *conn, const uint8_t *data, uint16_t length)
@@ -668,6 +741,7 @@ static void on_extended_version(struct bt_conn *conn, const uint8_t *data, uint1
 
 	if (!g7_parse_extended_version(data, length, &ver)) {
 		LOG_WRN("Malformed extended version reply (%u bytes)", length);
+		backfill_over(); /* the gap stays open for the next reading */
 		return;
 	}
 	LOG_INF("Session length %u s (%u.%u days), warm-up %u s, max %u days, hw %u",
@@ -682,8 +756,9 @@ static void on_extended_version(struct bt_conn *conn, const uint8_t *data, uint1
 
 	if (deferred_backfill.pending) {
 		deferred_backfill.pending = false;
-		request_backfill(conn, deferred_backfill.reading_s,
-				 deferred_backfill.have_last ? &deferred_backfill.last : NULL);
+		if (!request_backfill(conn, deferred_backfill.reading_s)) {
+			backfill_over();
+		}
 	}
 }
 
@@ -705,6 +780,8 @@ static void sync_sensor_clock(struct bt_conn *conn, uint32_t sensor_s)
 	}
 	g7_history_sync(sensor_s);
 	if (new_clock) {
+		gap.open = false; /* it was measured on the old clock */
+		deferred_backfill.pending = false;
 		bt_addr_le_copy(&clock_sensor, addr);
 		clock_known = true;
 		LOG_INF("Sensor clock: session running %u.%u days", sensor_s / 86400,
@@ -716,7 +793,8 @@ static void sync_sensor_clock(struct bt_conn *conn, uint32_t sensor_s)
 static void on_glucose(struct bt_conn *conn, const struct g7_glucose_reading *reading)
 {
 	struct g7_record last, rec;
-	bool have_last = g7_history_latest(&last);
+	bool usable = reading->glucose_valid && g7_state_usable(reading->algorithm_state);
+	bool waiting;
 
 	last_reading.valid = true;
 	last_reading.mgdl = reading->glucose_mgdl;
@@ -725,14 +803,15 @@ static void on_glucose(struct bt_conn *conn, const struct g7_glucose_reading *re
 	last_reading.trend_valid = reading->trend_valid;
 	last_reading.at_ms = k_uptime_get() - (int64_t)reading->age_s * 1000;
 
+	/* First: another sensor's records must be gone before we look for a gap. */
 	sync_sensor_clock(conn, reading->message_timestamp_s);
+	note_gap(reading->glucose_timestamp_s, g7_history_latest(&last) ? &last : NULL);
 	g7_cgms_set_sensor_state(g7_state_session_ended(reading->algorithm_state),
 				 g7_state_failed(reading->algorithm_state));
 
-	if (reading->glucose_valid && g7_state_usable(reading->algorithm_state)) {
+	if (usable) {
 		store_reading(reading->glucose_timestamp_s, reading->glucose_mgdl,
 			      reading->trend_valid, reading->trend_tenths_mgdl_per_min, &rec);
-		g7_cgms_notify_reading(&rec);
 	} else {
 		LOG_INF("Reading not usable (valid=%d, state 0x%02x) -- not forwarded",
 			reading->glucose_valid, reading->algorithm_state);
@@ -744,18 +823,23 @@ static void on_glucose(struct bt_conn *conn, const struct g7_glucose_reading *re
 	if (!session_length_known(conn) && !deferred_backfill.pending) {
 		deferred_backfill.pending = true;
 		deferred_backfill.reading_s = reading->glucose_timestamp_s;
-		deferred_backfill.have_last = have_last;
-		if (have_last) {
-			deferred_backfill.last = last;
-		}
-		request_session_info(conn);
+		waiting = request_session_info(conn) && gap.open && backfill_handle;
+	} else {
+		/* Also the fallback when last cycle's 0x52 went unanswered: do not
+		 * starve the history waiting for it.
+		 */
+		deferred_backfill.pending = false;
+		waiting = request_backfill(conn, reading->glucose_timestamp_s);
+	}
+
+	if (!usable) {
 		return;
 	}
-	/* Also the fallback when last cycle's 0x52 went unanswered: do not starve
-	 * the history waiting for it.
-	 */
-	deferred_backfill.pending = false;
-	request_backfill(conn, reading->glucose_timestamp_s, have_last ? &last : NULL);
+	if (waiting) {
+		hold_reading(&rec);
+	} else {
+		g7_cgms_notify_reading(&rec);
+	}
 }
 
 static uint8_t control_notify_cb(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
@@ -792,6 +876,8 @@ static uint8_t control_notify_cb(struct bt_conn *conn, struct bt_gatt_subscribe_
 	case G7_OP_BACKFILL_FINISHED:
 		LOG_INF("Backfill done: %u records received, %u new in history", backfill_rx,
 			backfill_new);
+		gap.open = false;
+		backfill_over();
 		break;
 	default:
 		LOG_INF("Unhandled control opcode 0x%02x (%u bytes)", opcode, length);
@@ -1201,6 +1287,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 		LOG_INF("No reading this time, next attempt in %d s", RETRY_BACKOFF_MS / 1000);
 	}
 	got_reading = false;
+	backfill_over(); /* if it was cut off, the gap stays open for the next reading */
 	g7_cgms_adv_resume();
 	g7_auth_abort();
 	phase = PHASE_IDLE;
@@ -1208,6 +1295,22 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 	default_conn = NULL;
 	start_scan();
 }
+
+/*
+ * The sensor has no key for our bond any more (it was paired with another app
+ * meanwhile). Encryption would fail the same way every time, before g7_auth can find
+ * out, so drop the bond and session key: the next connection pairs from scratch.
+ * On the work queue, as it writes to flash.
+ */
+static bt_addr_le_t stale_bond;
+
+static void drop_stale_bond(struct k_work *work)
+{
+	g7_config_clear_key();
+	bt_unpair(BT_ID_DEFAULT, &stale_bond);
+}
+
+static K_WORK_DEFINE(stale_bond_work, drop_stale_bond);
 
 static void security_changed(struct bt_conn *conn, bt_security_t level,
 			      enum bt_security_err err)
@@ -1218,6 +1321,12 @@ static void security_changed(struct bt_conn *conn, bt_security_t level,
 
 	if (err) {
 		LOG_ERR("Security failed (level %d, err %d)", level, err);
+		/* Only on this explicit answer: a weak signal must not cost us a good bond. */
+		if (phase == PHASE_SECURING && err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING) {
+			LOG_WRN("The sensor forgot our bond -- removing it, next connection re-pairs");
+			bt_addr_le_copy(&stale_bond, bt_conn_get_dst(conn));
+			k_work_submit(&stale_bond_work);
+		}
 		if (phase == PHASE_SECURING || phase == PHASE_BONDING) {
 			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		}
